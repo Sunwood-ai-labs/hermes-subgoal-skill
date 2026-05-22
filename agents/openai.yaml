@@ -1,0 +1,8 @@
+interface:
+  display_name: "Hermes Subgoal"
+  short_description: "Delegate QA-gated work to Hermes /goal with GLM 5.1."
+  brand_color: "#2F7A6A"
+  default_prompt: "Use $hermes-subgoal to delegate this task to Hermes Agent with a QA inventory, clear completion conditions, and Codex-only review/redelivery."
+
+policy:
+  allow_implicit_invocation: true

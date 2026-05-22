@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  hermes-subgoal --goal "mission text" [--timeout seconds] [--retries count] [--retry-delay seconds] [--turn-timeout seconds]
+  hermes-subgoal --goal-file mission.txt [--timeout seconds] [--retries count] [--retry-delay seconds] [--turn-timeout seconds]
+
+Runs Hermes Agent as a subordinate worker with Z.ai GLM 5.1 in non-interactive CLI mode.
+Codex should use this to delegate work, not to do the delegated work itself.
+EOF
+}
+
+goal=""
+goal_file=""
+timeout_seconds="900"
+retry_count="30"
+retry_delay_seconds="15"
+turn_timeout_seconds="600"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --goal)
+      goal="${2:-}"
+      shift 2
+      ;;
+    --goal-file)
+      goal_file="${2:-}"
+      shift 2
+      ;;
+    --timeout)
+      timeout_seconds="${2:-}"
+      shift 2
+      ;;
+    --retries)
+      retry_count="${2:-}"
+      shift 2
+      ;;
+    --retry-delay)
+      retry_delay_seconds="${2:-}"
+      shift 2
+      ;;
+    --turn-timeout)
+      turn_timeout_seconds="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -n "$goal_file" ]]; then
+  if [[ ! -f "$goal_file" ]]; then
+    echo "Goal file not found: $goal_file" >&2
+    exit 2
+  fi
+  goal="$(cat "$goal_file")"
+fi
+
+if [[ -z "${goal//[[:space:]]/}" ]]; then
+  echo "Missing --goal or --goal-file" >&2
+  usage >&2
+  exit 2
+fi
+
+for numeric_name in timeout_seconds retry_count retry_delay_seconds turn_timeout_seconds; do
+  numeric_value="${!numeric_name}"
+  if [[ -z "$numeric_value" || "$numeric_value" == *[!0-9]* ]]; then
+    echo "Invalid numeric value for $numeric_name: $numeric_value" >&2
+    exit 2
+  fi
+done
+
+if ! command -v hermes >/dev/null 2>&1; then
+  echo "hermes command not found" >&2
+  exit 127
+fi
+
+tmp_goal="$(mktemp "${TMPDIR:-/tmp}/hermes-subgoal.XXXXXXXXXX")"
+turn_out="$(mktemp "${TMPDIR:-/tmp}/hermes-subgoal-turn-out.XXXXXXXXXX")"
+turn_err="$(mktemp "${TMPDIR:-/tmp}/hermes-subgoal-turn-err.XXXXXXXXXX")"
+decision_status="$(mktemp "${TMPDIR:-/tmp}/hermes-subgoal-status.XXXXXXXXXX")"
+decision_continue="$(mktemp "${TMPDIR:-/tmp}/hermes-subgoal-continue.XXXXXXXXXX")"
+continuation_prompt="$(mktemp "${TMPDIR:-/tmp}/hermes-subgoal-continuation.XXXXXXXXXX")"
+printf '%s\n' "$goal" > "$tmp_goal"
+
+cleanup() {
+  rm -f "$tmp_goal" "$turn_out" "$turn_err" "$decision_status" "$decision_continue" "$continuation_prompt"
+}
+trap cleanup EXIT
+
+export HERMES_SUBGOAL_FILE="$tmp_goal"
+export HERMES_SUBGOAL_TIMEOUT="$timeout_seconds"
+
+prompt="You are Hermes, Codex's subordinate worker.
+
+Read the full mission from this local file and execute it exactly:
+$tmp_goal
+
+Treat that file as the source of truth for deliverables, non-goals, and QA criteria.
+Do the actual work; do not merely summarize the file.
+Keep all work within the mission scope.
+Finish only when the mission is complete or genuinely blocked, and report changed files, commands run, results, and remaining risks."
+
+start_seconds=$SECONDS
+
+run_with_deadline() {
+  local limit_seconds="$1"
+  shift
+
+  if (( limit_seconds <= 0 )); then
+    echo "Hermes CLI turn has no remaining deadline" >&2
+    return 124
+  fi
+
+  "$@" &
+  local child_pid=$!
+  local deadline=$((SECONDS + limit_seconds))
+
+  while kill -0 "$child_pid" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "Hermes CLI turn exceeded ${limit_seconds}s; terminating pid ${child_pid}" >&2
+      kill "$child_pid" 2>/dev/null || true
+      sleep 2
+      if kill -0 "$child_pid" 2>/dev/null; then
+        kill -KILL "$child_pid" 2>/dev/null || true
+      fi
+      wait "$child_pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+  done
+
+  wait "$child_pid"
+}
+
+is_transient_failure() {
+  local rc="$1"
+  if [[ "$rc" -eq 124 ]]; then
+    return 0
+  fi
+  grep -Eiq '(^|[^0-9])429([^0-9]|$)|Too Many Requests|rate[ -]?limit|exhausted|timeout|timed out|empty response|temporar|connection reset|server error|(^|[^0-9])5[0-9][0-9]([^0-9]|$)' "$turn_out" "$turn_err" 2>/dev/null
+}
+
+run_cli_turn_once() {
+  local turn_deadline="$1"
+  local query="$2"
+  : > "$turn_out"
+  : > "$turn_err"
+  if [[ -n "${session_id:-}" ]]; then
+    run_with_deadline "$turn_deadline" hermes chat --provider zai -m glm-5.1 -Q --yolo --accept-hooks --resume "$session_id" --max-turns 90 -q "$query" > "$turn_out" 2> "$turn_err"
+  else
+    run_with_deadline "$turn_deadline" hermes chat --provider zai -m glm-5.1 -Q --yolo --accept-hooks --max-turns 90 -q "$query" > "$turn_out" 2> "$turn_err"
+  fi
+}
+
+run_cli_turn() {
+  local query="$1"
+  local attempt=1
+  local max_attempts=$((retry_count + 1))
+  local rc=0
+
+  while :; do
+    local elapsed=$((SECONDS - start_seconds))
+    local remaining=$((timeout_seconds - elapsed))
+    local turn_deadline="$remaining"
+
+    if (( remaining <= 0 )); then
+      echo "Timed out waiting for Hermes CLI goal completion" >&2
+      return 124
+    fi
+    if (( turn_timeout_seconds > 0 && turn_timeout_seconds < turn_deadline )); then
+      turn_deadline="$turn_timeout_seconds"
+    fi
+
+    echo "Starting Hermes CLI turn attempt ${attempt}/${max_attempts} with ${turn_deadline}s deadline" >&2
+    set +e
+    run_cli_turn_once "$turn_deadline" "$query"
+    rc=$?
+    set -e
+    if [[ "$rc" -eq 0 ]]; then
+      return 0
+    fi
+
+    if (( attempt >= max_attempts )) || ! is_transient_failure "$rc"; then
+      return "$rc"
+    fi
+
+    cat "$turn_out"
+    cat "$turn_err" >&2
+    local delay="$retry_delay_seconds"
+    local after_delay_remaining=$((timeout_seconds - (SECONDS - start_seconds)))
+    if (( after_delay_remaining <= 0 )); then
+      echo "Hermes CLI turn failed transiently (rc=${rc}) but no retry time remains" >&2
+      return 124
+    fi
+    if (( delay > after_delay_remaining )); then
+      delay="$after_delay_remaining"
+    fi
+    if (( delay > 0 )); then
+      echo "Hermes CLI turn failed transiently (rc=${rc}, attempt ${attempt}/${max_attempts}); retrying after ${delay}s" >&2
+      sleep "$delay"
+    else
+      echo "Hermes CLI turn failed transiently (rc=${rc}, attempt ${attempt}/${max_attempts}); retrying immediately" >&2
+    fi
+    attempt=$((attempt + 1))
+  done
+}
+
+evaluate_goal_turn() {
+  HERMES_SUBGOAL_SESSION_ID="$session_id" \
+  HERMES_SUBGOAL_GOAL_TEXT="$prompt" \
+  HERMES_SUBGOAL_RESPONSE_FILE="$turn_out" \
+  HERMES_SUBGOAL_STATUS_FILE="$decision_status" \
+  HERMES_SUBGOAL_CONTINUE_FILE="$decision_continue" \
+  HERMES_SUBGOAL_CONTINUATION_FILE="$continuation_prompt" \
+  /Users/admin/.hermes/hermes-agent/venv/bin/python - <<'PY'
+import os
+import sys
+
+from hermes_cli.config import load_config
+from hermes_cli.goals import GoalManager
+
+sid = os.environ["HERMES_SUBGOAL_SESSION_ID"].strip()
+goal = os.environ["HERMES_SUBGOAL_GOAL_TEXT"]
+response_file = os.environ["HERMES_SUBGOAL_RESPONSE_FILE"]
+status_file = os.environ["HERMES_SUBGOAL_STATUS_FILE"]
+continue_file = os.environ["HERMES_SUBGOAL_CONTINUE_FILE"]
+continuation_file = os.environ["HERMES_SUBGOAL_CONTINUATION_FILE"]
+
+with open(response_file, "r", encoding="utf-8", errors="replace") as fh:
+    last_response = fh.read()
+
+try:
+    cfg = load_config() or {}
+    max_turns = int((cfg.get("goals") or {}).get("max_turns", 20) or 20)
+except Exception:
+    max_turns = 20
+
+mgr = GoalManager(session_id=sid, default_max_turns=max_turns)
+if not mgr.has_goal():
+    mgr.set(goal, max_turns=max_turns)
+
+decision = mgr.evaluate_after_turn(last_response, user_initiated=True)
+message = decision.get("message") or ""
+if message:
+    print(message, file=sys.stderr)
+
+with open(status_file, "w", encoding="utf-8") as fh:
+    fh.write(str(decision.get("status") or ""))
+with open(continue_file, "w", encoding="utf-8") as fh:
+    fh.write("1" if decision.get("should_continue") else "0")
+with open(continuation_file, "w", encoding="utf-8") as fh:
+    fh.write(decision.get("continuation_prompt") or "")
+PY
+}
+
+session_id=""
+query="$prompt"
+
+while :; do
+  if (( SECONDS - start_seconds >= timeout_seconds )); then
+    echo "Timed out waiting for Hermes CLI goal completion" >&2
+    exit 124
+  fi
+
+  set +e
+  run_cli_turn "$query"
+  rc=$?
+  set -e
+  cat "$turn_out"
+  cat "$turn_err" >&2
+  if [[ "$rc" -ne 0 ]]; then
+    exit "$rc"
+  fi
+
+  if [[ -z "$session_id" ]]; then
+    session_id="$(sed -n 's/^session_id:[[:space:]]*//p' "$turn_err" | tail -n 1)"
+    if [[ -z "$session_id" ]]; then
+      echo "Hermes CLI did not report a session_id; cannot attach GoalManager" >&2
+      exit 1
+    fi
+  fi
+
+  evaluate_goal_turn
+  status="$(cat "$decision_status")"
+  should_continue="$(cat "$decision_continue")"
+
+  if [[ "$status" == "done" ]]; then
+    exit 0
+  fi
+  if [[ "$should_continue" != "1" ]]; then
+    echo "Hermes CLI goal stopped with status: ${status:-unknown}" >&2
+    exit 3
+  fi
+
+  query="$(cat "$continuation_prompt")"
+  if [[ -z "${query//[[:space:]]/}" ]]; then
+    echo "Hermes GoalManager requested continuation without a prompt" >&2
+    exit 3
+  fi
+done

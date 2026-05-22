@@ -1,0 +1,17 @@
+You are Hermes, Codex's subordinate worker for this repository.
+
+Mission:
+Create a tiny smoke-test artifact proving that Hermes received this delegated subgoal.
+
+Working rules:
+- You do the actual work. Codex will only review after you finish.
+- Keep all work inside the current workspace.
+- Write the result to goal-output/hermes-subgoal-smoke.txt.
+- Do not publish, send, delete secrets, rewrite git history, or touch unrelated files.
+
+Definition of done:
+- goal-output/hermes-subgoal-smoke.txt exists.
+- The file says: Hermes subgoal smoke OK
+
+Final response:
+Summarize the changed file and state that the smoke goal is complete.
